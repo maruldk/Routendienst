@@ -69,14 +69,23 @@ jobs:
         run: |
           docker run -d --name probe -p 127.0.0.1:5000:5000 -v "$PWD:/data:ro" "$OSRM_BILD" \
             osrm-routed --algorithm mld --mmap /data/mittelhessen.osrm
-          for i in $(seq 1 60); do
-            curl -fs "http://127.0.0.1:5000/route/v1/driving/$PROBE?overview=false" > probe.json && break
+          : > probe.json
+          for i in $(seq 1 90); do
+            code=$(curl -s -o probe.json -w '%{http_code}' "http://127.0.0.1:5000/route/v1/driving/$PROBE?overview=false" || true)
+            [ "$code" != "000" ] && break
             sleep 2
           done
-          docker logs probe | tail -20
-          docker rm -f probe
-          jq -e --argjson lo "$PROBE_MIN_M" --argjson hi "$PROBE_MAX_M" \
-            '.code == "Ok" and .routes[0].distance > $lo and .routes[0].distance < $hi' probe.json
+          docker logs probe > routed.log 2>&1 || true
+          docker rm -f probe >/dev/null
+          tail -20 routed.log
+          # Anmerkungen sind auch ohne Anmeldung lesbar — so sieht man den Grund, falls etwas schiefgeht.
+          if ! jq -e --argjson lo "$PROBE_MIN_M" --argjson hi "$PROBE_MAX_M" \
+              '.code == "Ok" and .routes[0].distance > $lo and .routes[0].distance < $hi' probe.json >/dev/null 2>&1; then
+            echo "::error title=Probefahrt::HTTP ${code:-?} Antwort: $(head -c 400 probe.json | tr '\n' ' ')"
+            echo "::error title=osrm-routed::$(tail -8 routed.log | tr '\n' '|' | head -c 900)"
+            ls -la
+            exit 1
+          fi
           jq -c '{code, distance: .routes[0].distance}' probe.json
 
       - name: Packen
