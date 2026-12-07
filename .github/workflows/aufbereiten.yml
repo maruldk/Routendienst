@@ -92,7 +92,7 @@ jobs:
         working-directory: ${{ runner.temp }}/arbeit
         run: |
           docker run -d --name probe -p 127.0.0.1:5000:5000 -v "$PWD:/data:ro" "$OSRM_BILD" \
-            osrm-routed --algorithm mld --mmap /data/mittelhessen.osrm
+            osrm-routed --algorithm mld --mmap=true /data/mittelhessen.osrm
           : > probe.json
           for i in $(seq 1 90); do
             code=$(curl -s -o probe.json -w '%{http_code}' "http://127.0.0.1:5000/route/v1/driving/$PROBE?overview=false" || true)
