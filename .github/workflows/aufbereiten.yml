@@ -1,0 +1,110 @@
+# Bereitet die Straßendaten für Mittelhessen für den Routendienst OSRM auf und stellt sie als Release bereit.
+# Monatlich, bei jedem Push auf main und von Hand. Veröffentlicht wird nur, wenn die Probefahrt stimmt.
+name: Kartendaten aufbereiten
+
+on:
+  schedule:
+    - cron: '17 2 3 * *'   # am 3. jedes Monats, 02:17 UTC
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aufbereiten
+  cancel-in-progress: false
+
+env:
+  OSRM_BILD: ghcr.io/project-osrm/osrm-backend:v5.27.1
+  QUELLE: https://download.geofabrik.de/europe/germany/hessen-latest.osm.pbf
+  KASTEN: '7.9,50.1,9.2,51.0'        # Mittelhessen: Länge 7,9–9,2 °O, Breite 50,1–51,0 °N
+  PROBE: '8.4975,50.5655;8.6780,50.5840'
+  PROBE_MIN_M: '10000'
+  PROBE_MAX_M: '20000'
+
+jobs:
+  aufbereiten:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Werkzeuge
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q osmium-tool zstd jq
+
+      - name: Hessen laden und prüfen
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p arbeit && cd arbeit
+          curl -fsSL --retry 3 -o hessen.osm.pbf "$QUELLE"
+          curl -fsSL --retry 3 -o hessen.osm.pbf.md5 "$QUELLE.md5"
+          echo "$(cut -d' ' -f1 hessen.osm.pbf.md5)  hessen.osm.pbf" | md5sum -c -
+          osmium fileinfo -g header.option.osmosis_replication_timestamp hessen.osm.pbf > datenstand.txt || echo unbekannt > datenstand.txt
+          cat datenstand.txt
+
+      - name: Auf Mittelhessen zuschneiden
+        working-directory: ${{ runner.temp }}/arbeit
+        run: |
+          osmium extract -b "$KASTEN" --strategy=complete_ways -o mittelhessen.osm.pbf hessen.osm.pbf
+          rm hessen.osm.pbf
+          ls -la
+
+      - name: OSRM aufbereiten (car, MLD)
+        working-directory: ${{ runner.temp }}/arbeit
+        run: |
+          docker pull "$OSRM_BILD"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$OSRM_BILD" > bild-digest.txt
+          docker run --rm -v "$PWD:/data" "$OSRM_BILD" osrm-extract -p /opt/car.lua /data/mittelhessen.osm.pbf
+          docker run --rm -v "$PWD:/data" "$OSRM_BILD" osrm-partition /data/mittelhessen.osrm
+          docker run --rm -v "$PWD:/data" "$OSRM_BILD" osrm-customize /data/mittelhessen.osrm
+          rm mittelhessen.osm.pbf
+          ls -la
+
+      - name: Probefahrt
+        working-directory: ${{ runner.temp }}/arbeit
+        run: |
+          docker run -d --name probe -p 127.0.0.1:5000:5000 -v "$PWD:/data:ro" "$OSRM_BILD" \
+            osrm-routed --algorithm mld --mmap /data/mittelhessen.osrm
+          for i in $(seq 1 60); do
+            curl -fs "http://127.0.0.1:5000/route/v1/driving/$PROBE?overview=false" > probe.json && break
+            sleep 2
+          done
+          docker logs probe | tail -20
+          docker rm -f probe
+          jq -e --argjson lo "$PROBE_MIN_M" --argjson hi "$PROBE_MAX_M" \
+            '.code == "Ok" and .routes[0].distance > $lo and .routes[0].distance < $hi' probe.json
+          jq -c '{code, distance: .routes[0].distance}' probe.json
+
+      - name: Packen
+        working-directory: ${{ runner.temp }}/arbeit
+        run: |
+          tar -cf - mittelhessen.osrm* | zstd -10 -T0 -o osrm-mittelhessen.tar.zst
+          sha256sum osrm-mittelhessen.tar.zst > osrm-mittelhessen.tar.zst.sha256
+          jq -n \
+            --arg bild "$OSRM_BILD" --arg digest "$(cat bild-digest.txt)" --arg kasten "$KASTEN" \
+            --arg quelle "$QUELLE" --arg datenstand "$(cat datenstand.txt)" \
+            --arg gebaut "$(date -u +%FT%TZ)" --arg commit "$GITHUB_SHA" \
+            --argjson probe_m "$(jq '.routes[0].distance' probe.json)" \
+            '{bild: $bild, digest: $digest, kasten: $kasten, quelle: $quelle, datenstand: $datenstand,
+              gebaut_am: $gebaut, commit: $commit, probe_m: $probe_m}' > manifest.json
+          cat manifest.json
+          ls -la osrm-mittelhessen.tar.zst
+
+      - name: Veröffentlichen
+        working-directory: ${{ runner.temp }}/arbeit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="stand-$(date -u +%Y%m%d-%H%M)"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --latest \
+            --title "Mittelhessen $(date -u +%F)" \
+            --notes "Straßendaten Mittelhessen für OSRM $(jq -r .bild manifest.json), Datenstand $(jq -r .datenstand manifest.json). Probefahrt $(jq -r .probe_m manifest.json) m. © OpenStreetMap-Mitwirkende, ODbL." \
+            osrm-mittelhessen.tar.zst osrm-mittelhessen.tar.zst.sha256 manifest.json
+          # Nur die letzten drei Stände behalten.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[3:] | .[].tagName' |
+            while read -r alt; do gh release delete "$alt" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag; done
