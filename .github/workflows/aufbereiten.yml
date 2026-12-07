@@ -18,7 +18,7 @@ concurrency:
 
 env:
   OSRM_BILD: ghcr.io/project-osrm/osrm-backend:v5.27.1
-  QUELLE: https://download.geofabrik.de/europe/germany/hessen-latest.osm.pbf
+  QUELLE: https://download.geofabrik.de/europe/germany/hessen/hessen-latest.osm.pbf
   KASTEN: '7.9,50.1,9.2,51.0'        # Mittelhessen: Länge 7,9–9,2 °O, Breite 50,1–51,0 °N
   PROBE: '8.4975,50.5655;8.6780,50.5840'
   PROBE_MIN_M: '10000'
@@ -40,8 +40,18 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           mkdir -p arbeit && cd arbeit
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o hessen.osm.pbf "$QUELLE"
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o hessen.osm.pbf.md5 "$QUELLE.md5"
+          # Geofabrik leitet „latest“ über http auf eine Datei mit Datum weiter. Die Weiterleitungen werden
+          # hier selbst verfolgt und stets über https geladen.
+          ziel="$QUELLE"
+          for i in 1 2 3 4 5; do
+            ort=$(curl -sSI --retry 5 --retry-delay 20 --retry-all-errors "$ziel" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}' | tail -1)
+            [ -z "$ort" ] && break
+            case "$ort" in /*) ort="https://download.geofabrik.de$ort";; esac
+            ziel="https://${ort#*://}"
+          done
+          echo "Datei: $ziel"
+          curl -fsSL --proto '=https' --retry 5 --retry-delay 20 --retry-all-errors -o hessen.osm.pbf "$ziel"
+          curl -fsSL --proto '=https' --retry 5 --retry-delay 20 --retry-all-errors -o hessen.osm.pbf.md5 "$ziel.md5"
           echo "$(cut -d' ' -f1 hessen.osm.pbf.md5)  hessen.osm.pbf" | md5sum -c -
           osmium fileinfo -g header.option.osmosis_replication_timestamp hessen.osm.pbf > datenstand.txt || echo unbekannt > datenstand.txt
           cat datenstand.txt
