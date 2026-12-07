@@ -19,6 +19,7 @@ concurrency:
 env:
   OSRM_BILD: ghcr.io/project-osrm/osrm-backend:v5.27.1
   QUELLE: https://download.geofabrik.de/europe/germany/hessen/hessen-latest.osm.pbf
+  AUSWEICH: https://download.openstreetmap.fr/extracts/europe/germany.osm.pbf
   KASTEN: '7.9,50.1,9.2,51.0'        # Mittelhessen: Länge 7,9–9,2 °O, Breite 50,1–51,0 °N
   PROBE: '8.4975,50.5655;8.6780,50.5840'
   PROBE_MIN_M: '10000'
@@ -38,20 +39,33 @@ jobs:
 
       - name: Hessen laden und prüfen
         working-directory: ${{ runner.temp }}
+        shell: bash --noprofile --norc -e {0}
         run: |
           mkdir -p arbeit && cd arbeit
-          # Geofabrik leitet „latest“ über http auf eine Datei mit Datum weiter. Die Weiterleitungen werden
-          # hier selbst verfolgt und stets über https geladen.
+          laden() {  # $1 = Adresse; legt hessen.osm.pbf und hessen.osm.pbf.md5 an
+            curl -fsSL --proto '=https' --connect-timeout 30 --retry 3 --retry-delay 15 --retry-all-errors -o hessen.osm.pbf.md5 "$1.md5" 2>fehler.txt &&
+            curl -fsSL --proto '=https' --connect-timeout 30 --retry 3 --retry-delay 15 --retry-all-errors -o hessen.osm.pbf "$1" 2>>fehler.txt
+          }
+          # 1. Geofabrik (Hessen). „latest“ leitet über http auf eine Datei mit Datum weiter —
+          #    die Weiterleitungen selbst verfolgen und stets über https laden.
           ziel="$QUELLE"
           for i in 1 2 3 4 5; do
-            ort=$(curl -sSI --retry 5 --retry-delay 20 --retry-all-errors "$ziel" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}' | tail -1)
+            ort=$(curl -sSI --connect-timeout 30 "$ziel" 2>>fehler.txt | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}' | tail -1)
             [ -z "$ort" ] && break
             case "$ort" in /*) ort="https://download.geofabrik.de$ort";; esac
             ziel="https://${ort#*://}"
           done
           echo "Datei: $ziel"
-          curl -fsSL --proto '=https' --retry 5 --retry-delay 20 --retry-all-errors -o hessen.osm.pbf "$ziel"
-          curl -fsSL --proto '=https' --retry 5 --retry-delay 20 --retry-all-errors -o hessen.osm.pbf.md5 "$ziel.md5"
+          if laden "$ziel"; then
+            echo "Quelle: Geofabrik Hessen" > quelle.txt
+          else
+            echo "::warning title=Geofabrik nicht erreichbar::$(tr '\n' ' ' < fehler.txt | head -c 600) — weiche auf openstreetmap.fr (Deutschland) aus"
+            # 2. Ausweichquelle: ganz Deutschland von openstreetmap.fr, danach auf den Kasten zugeschnitten.
+            : > fehler.txt
+            laden "$AUSWEICH" || { echo "::error title=Download::$(tr '\n' ' ' < fehler.txt | head -c 600)"; exit 1; }
+            echo "Quelle: openstreetmap.fr Deutschland" > quelle.txt
+          fi
+          cat quelle.txt; ls -la hessen.osm.pbf
           echo "$(cut -d' ' -f1 hessen.osm.pbf.md5)  hessen.osm.pbf" | md5sum -c -
           osmium fileinfo -g header.option.osmosis_replication_timestamp hessen.osm.pbf > datenstand.txt || echo unbekannt > datenstand.txt
           cat datenstand.txt
@@ -105,7 +119,7 @@ jobs:
           sha256sum osrm-mittelhessen.tar.zst > osrm-mittelhessen.tar.zst.sha256
           jq -n \
             --arg bild "$OSRM_BILD" --arg digest "$(cat bild-digest.txt)" --arg kasten "$KASTEN" \
-            --arg quelle "$QUELLE" --arg datenstand "$(cat datenstand.txt)" \
+            --arg quelle "$(cat quelle.txt)" --arg datenstand "$(cat datenstand.txt)" \
             --arg gebaut "$(date -u +%FT%TZ)" --arg commit "$GITHUB_SHA" \
             --argjson probe_m "$(jq '.routes[0].distance' probe.json)" \
             '{bild: $bild, digest: $digest, kasten: $kasten, quelle: $quelle, datenstand: $datenstand,
