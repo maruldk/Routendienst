@@ -115,7 +115,15 @@ jobs:
       - name: Packen
         working-directory: ${{ runner.temp }}/arbeit
         run: |
+          # Die Dateien entstehen im Container als root — erst übernehmen, dann packen und auf Vollständigkeit prüfen.
+          sudo chown -R "$(id -u):$(id -g)" .
+          chmod -R a+rX .
+          ls -la mittelhessen.osrm*
+          test -s mittelhessen.osrm.fileIndex || { echo "::error title=Packen::mittelhessen.osrm.fileIndex fehlt"; exit 1; }
           tar -cf - mittelhessen.osrm* | zstd -10 -T0 -o osrm-mittelhessen.tar.zst
+          drin=$(zstd -dc osrm-mittelhessen.tar.zst | tar -tf - | sort); da=$(ls -1 mittelhessen.osrm* | sort)
+          [ "$drin" = "$da" ] || { echo "::error title=Packen::Paket unvollständig"; diff <(echo "$da") <(echo "$drin") || true; exit 1; }
+          echo "$(echo "$drin" | wc -l) Dateien im Paket"
           sha256sum osrm-mittelhessen.tar.zst > osrm-mittelhessen.tar.zst.sha256
           jq -n \
             --arg bild "$OSRM_BILD" --arg digest "$(cat bild-digest.txt)" --arg kasten "$KASTEN" \
